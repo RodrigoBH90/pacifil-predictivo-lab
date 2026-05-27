@@ -1,0 +1,120 @@
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from typing import Optional, List
+from database import get_db
+
+router = APIRouter()
+
+class ResinaBase(BaseModel):
+    nombre_comercial: str
+    fabricante: Optional[str] = None
+    familia: Optional[str] = None
+    tipo_pe: Optional[str] = None
+    comonomero: Optional[str] = None
+    tecnologia: Optional[str] = None
+    densidad: Optional[float] = None
+    mfi: Optional[float] = None
+    unidad_mfi: Optional[str] = "g/10min"
+    antiblock: Optional[bool] = False
+    slip: Optional[bool] = False
+    processing_aid: Optional[bool] = False
+    aplicaciones: Optional[str] = None
+    procesos: Optional[str] = None
+    temp_min_c: Optional[float] = None
+    temp_max_c: Optional[float] = None
+    estado: Optional[str] = "activa"
+    observaciones: Optional[str] = None
+
+class PropiedadInput(BaseModel):
+    propiedad: str
+    direccion: Optional[str] = "--"
+    valor: Optional[float] = None
+    unidad: Optional[str] = None
+    norma: Optional[str] = None
+    espesor_ref_um: Optional[float] = None
+
+def rows_to_list(rows):
+    return [dict(r) for r in rows]
+
+@router.get("/")
+def listar_resinas(estado: Optional[str] = None):
+    conn = get_db()
+    if estado:
+        rows = conn.execute("SELECT * FROM resinas WHERE estado=? ORDER BY nombre_comercial", (estado,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM resinas ORDER BY nombre_comercial").fetchall()
+    result = rows_to_list(rows)
+    for r in result:
+        r["propiedades"] = rows_to_list(conn.execute(
+            "SELECT * FROM resin_propiedades WHERE resin_id=?", (r["id"],)).fetchall())
+    conn.close()
+    return result
+
+@router.get("/{resin_id}")
+def obtener_resina(resin_id: int):
+    conn = get_db()
+    r = conn.execute("SELECT * FROM resinas WHERE id=?", (resin_id,)).fetchone()
+    if not r:
+        raise HTTPException(404, "Resina no encontrada")
+    result = dict(r)
+    result["propiedades"] = rows_to_list(conn.execute(
+        "SELECT * FROM resin_propiedades WHERE resin_id=? ORDER BY propiedad,direccion", (resin_id,)).fetchall())
+    conn.close()
+    return result
+
+@router.post("/")
+def crear_resina(data: ResinaBase):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("""INSERT INTO resinas
+        (nombre_comercial,fabricante,familia,tipo_pe,comonomero,tecnologia,
+         densidad,mfi,unidad_mfi,antiblock,slip,processing_aid,
+         aplicaciones,procesos,temp_min_c,temp_max_c,estado,observaciones)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (data.nombre_comercial,data.fabricante,data.familia,data.tipo_pe,
+         data.comonomero,data.tecnologia,data.densidad,data.mfi,data.unidad_mfi,
+         int(data.antiblock),int(data.slip),int(data.processing_aid),
+         data.aplicaciones,data.procesos,data.temp_min_c,data.temp_max_c,
+         data.estado,data.observaciones))
+    rid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return {"id": rid}
+
+@router.put("/{resin_id}")
+def actualizar_resina(resin_id: int, data: ResinaBase):
+    conn = get_db()
+    conn.execute("""UPDATE resinas SET
+        nombre_comercial=?,fabricante=?,familia=?,tipo_pe=?,comonomero=?,tecnologia=?,
+        densidad=?,mfi=?,unidad_mfi=?,antiblock=?,slip=?,processing_aid=?,
+        aplicaciones=?,procesos=?,temp_min_c=?,temp_max_c=?,estado=?,observaciones=?
+        WHERE id=?""",
+        (data.nombre_comercial,data.fabricante,data.familia,data.tipo_pe,
+         data.comonomero,data.tecnologia,data.densidad,data.mfi,data.unidad_mfi,
+         int(data.antiblock),int(data.slip),int(data.processing_aid),
+         data.aplicaciones,data.procesos,data.temp_min_c,data.temp_max_c,
+         data.estado,data.observaciones,resin_id))
+    conn.commit()
+    conn.close()
+    return {"mensaje": "Actualizada"}
+
+@router.post("/{resin_id}/propiedades")
+def agregar_propiedad(resin_id: int, data: PropiedadInput):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("""INSERT INTO resin_propiedades
+        (resin_id,propiedad,direccion,valor,unidad,norma,espesor_ref_um)
+        VALUES (?,?,?,?,?,?,?)""",
+        (resin_id,data.propiedad,data.direccion,data.valor,data.unidad,data.norma,data.espesor_ref_um))
+    pid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return {"id": pid}
+
+@router.delete("/{resin_id}")
+def eliminar_resina(resin_id: int):
+    conn = get_db()
+    conn.execute("UPDATE resinas SET estado='inactiva' WHERE id=?", (resin_id,))
+    conn.commit()
+    conn.close()
+    return {"mensaje": "Resina desactivada"}

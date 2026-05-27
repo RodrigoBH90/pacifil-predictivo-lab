@@ -1,0 +1,80 @@
+// Laboratorio.jsx
+import React, { useState, useEffect } from 'react'
+import { formulasAPI, laboratorioAPI } from '../utils/api'
+import { PageTopbar, Icons, Spinner, EmptyState } from '../components/UI'
+
+export function Laboratorio() {
+  const [formulas, setFormulas] = useState([])
+  const [selId, setSelId] = useState('')
+  const [ensayos, setEnsayos] = useState([])
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => { formulasAPI.list().then(r => setFormulas(r.data)) }, [])
+
+  const loadEnsayos = (fid) => {
+    setSelId(fid)
+    if (!fid) { setEnsayos([]); return }
+    setLoading(true)
+    laboratorioAPI.list(fid).then(r => setEnsayos(r.data)).finally(() => setLoading(false))
+  }
+
+  const byTipo = {}
+  ensayos.forEach(e => { if (!byTipo[e.tipo_ensayo]) byTipo[e.tipo_ensayo] = []; byTipo[e.tipo_ensayo].push(e) })
+
+  return (
+    <>
+      <PageTopbar title="Laboratorio" subtitle="Resultados de ensayos por fórmula" />
+      <div className="page-content">
+        <div className="card">
+          <div className="form-grid form-grid-3">
+            <div className="field" style={{ gridColumn: '1 / 3' }}>
+              <label>Seleccionar fórmula</label>
+              <select value={selId} onChange={e => loadEnsayos(e.target.value)}>
+                <option value="">-- Seleccionar fórmula --</option>
+                {formulas.map(f => <option key={f.id} value={f.id}>{f.codigo_formula || `F${f.id}`} — {f.descripcion || ''}</option>)}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {loading && <div style={{ textAlign:'center', padding:20 }}><Spinner /></div>}
+
+        {!loading && !selId && <EmptyState message="Seleccioná una fórmula para ver sus ensayos de laboratorio." />}
+
+        {!loading && selId && Object.keys(byTipo).length === 0 && (
+          <EmptyState message="Esta fórmula no tiene ensayos cargados. Importá un Excel con los resultados." />
+        )}
+
+        {Object.entries(byTipo).map(([tipo, items]) => (
+          <div key={tipo} className="card">
+            <div className="card-title"><Icons.Flask /> {tipo}</div>
+            <div className="table-wrap">
+              <table>
+                <thead><tr>
+                  <th>Propiedad</th><th>Dir.</th><th>Promedio</th>
+                  <th>Mín.</th><th>Máx.</th><th>Unidad</th><th>Norma</th><th>Estado</th>
+                </tr></thead>
+                <tbody>
+                  {items.map(e => (
+                    <tr key={e.id}>
+                      <td>{e.propiedad}</td>
+                      <td><strong>{e.direccion || '--'}</strong></td>
+                      <td><strong>{e.flag_no_rompeu ? <span style={{color:'var(--g2)'}}>Não Rompeu</span> : (e.valor_promedio ?? '--')}</strong></td>
+                      <td style={{color:'var(--tx3)'}}>{e.valor_minimo ?? '--'}</td>
+                      <td style={{color:'var(--tx3)'}}>{e.valor_maximo ?? '--'}</td>
+                      <td style={{color:'var(--tx3)',fontSize:11}}>{e.unidad || '--'}</td>
+                      <td style={{fontSize:10}}>{e.norma || '--'}</td>
+                      <td><span className={`badge badge-${e.estado==='válido'?'green':'yellow'}`}>{e.estado}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  )
+}
+
+export default Laboratorio

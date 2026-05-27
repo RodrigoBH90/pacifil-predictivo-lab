@@ -1,0 +1,312 @@
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+from typing import Optional, Dict, List
+from database import get_db
+import json, math
+
+router = APIRouter()
+
+# Propiedades de resinas para motor predictivo
+# Valores normalizados a 100µm para comparación
+RESIN_PROPS = {
+    "DOWLEX NG2045B":   {"densidad":0.920,"mfi":1.0,"dart":250,"elong_dm":840,"elong_dt":1100,"mod_dm":195,"mod_dt":226,"tear_dm":590,"tear_dt":880,"tens_dm":None,"tens_dt":None},
+    "DOWLEX NG2049B":   {"densidad":0.926,"mfi":1.0,"dart":220,"elong_dm":630,"elong_dt":740,"mod_dm":235,"mod_dt":281,"tear_dm":350,"tear_dt":800,"tens_dm":48,"tens_dt":42},
+    "DOW LLDPE 1613":   {"densidad":0.923,"mfi":1.3,"dart":260,"elong_dm":880,"elong_dt":950,"mod_dm":202,"mod_dt":231,"tear_dm":750,"tear_dt":1000,"tens_dm":36,"tens_dt":37},
+    "FLEXUS 9200ES":    {"densidad":0.917,"mfi":1.0,"dart":1300,"elong_dm":960,"elong_dt":1090,"mod_dm":170,"mod_dt":190,"tear_dm":780,"tear_dt":1820,"tens_dm":40,"tens_dt":45},
+    "FLEXUS 9200":      {"densidad":0.917,"mfi":1.0,"dart":1300,"elong_dm":960,"elong_dt":1090,"mod_dm":170,"mod_dt":190,"tear_dm":780,"tear_dt":1820,"tens_dm":40,"tens_dt":45},
+    "PROXESS 1809":     {"densidad":0.918,"mfi":0.9,"dart":300,"elong_dm":770,"elong_dt":930,"mod_dm":164,"mod_dt":180,"tear_dm":370,"tear_dt":870,"tens_dm":40,"tens_dt":30},
+    "LH118":            {"densidad":0.916,"mfi":1.0,"dart":150,"elong_dm":1080,"elong_dt":1360,"mod_dm":200,"mod_dt":210,"tear_dm":300,"tear_dt":510,"tens_dm":40,"tens_dt":40},
+    "TX7001":           {"densidad":0.922,"mfi":0.14,"dart":230,"elong_dm":350,"elong_dt":940,"mod_dm":150,"mod_dt":170,"tear_dm":180,"tear_dt":200,"tens_dm":25,"tens_dt":25},
+    "TX7003":           {"densidad":0.922,"mfi":0.27,"dart":230,"elong_dm":380,"elong_dt":910,"mod_dm":140,"mod_dt":150,"tear_dm":300,"tear_dt":220,"tens_dm":20,"tens_dt":20},
+}
+MB_DEFAULT = {"densidad":1.05,"mfi":5.0,"dart":0,"elong_dm":0,"elong_dt":0,"mod_dm":0,"mod_dt":0,"tear_dm":0,"tear_dt":0,"tens_dm":0,"tens_dt":0}
+
+def normalize_name(name: str) -> str:
+    n = name.upper().strip()
+    aliases = {
+        "DOWLEX NG 2045B":"DOWLEX NG2045B","DOWLEX2045B":"DOWLEX NG2045B",
+        "DOWLEX NG 2049B":"DOWLEX NG2049B","DOWLEX2049B":"DOWLEX NG2049B",
+        "DOW LLDPE1613":"DOW LLDPE 1613","LLDPE 1613":"DOW LLDPE 1613",
+        "FLEXUS 9200ES MX ASTM":"FLEXUS 9200ES","FLEXUS9200":"FLEXUS 9200ES",
+        "PROXESS1809":"PROXESS 1809","PROXESS 1809":"PROXESS 1809",
+        "TX 7001":"TX7001","TX 7003":"TX7003",
+        "LH 118":"LH118",
+    }
+    return aliases.get(n, n)
+
+def get_resin_data(name: str) -> dict:
+    normalized = normalize_name(name)
+    return RESIN_PROPS.get(normalized, MB_DEFAULT)
+
+class ComponenteSim(BaseModel):
+    material_nombre: str
+    porcentaje: float  # % total fórmula
+
+class SimulacionInput(BaseModel):
+    descripcion: Optional[str] = None
+    producto: Optional[str] = "Silo Bolsa"
+    objetivo_tecnico: Optional[str] = "Balance general"
+    espesor_um: Optional[float] = 215
+    componentes: List[ComponenteSim] = []
+    usuario: Optional[str] = "Rodrigo Barrios"
+
+def calcular_propiedades_ponderadas(componentes: List[ComponenteSim]) -> dict:
+    total_pct = sum(c.porcentaje for c in componentes)
+    if total_pct == 0:
+        return {}
+
+    props = {"densidad":0,"mfi":0,"dart":0,"elong_dm":0,"elong_dt":0,
+             "mod_dm":0,"mod_dt":0,"tear_dm":0,"tear_dt":0,"tens_dm":0,"tens_dt":0}
+
+    dart_total = 0
+    dart_weight = 0
+
+    for comp in componentes:
+        f = comp.porcentaje / total_pct
+        rd = get_resin_data(comp.material_nombre)
+        props["densidad"] += rd["densidad"] * f
+        props["mfi"] += rd["mfi"] * f
+        props["elong_dm"] += rd["elong_dm"] * f
+        props["elong_dt"] += rd["elong_dt"] * f
+        props["mod_dm"] += rd["mod_dm"] * f
+        props["mod_dt"] += rd["mod_dt"] * f
+        props["tear_dm"] += rd["tear_dm"] * f
+        props["tear_dt"] += rd["tear_dt"] * f
+        if rd["tens_dm"]:
+            props["tens_dm"] += rd["tens_dm"] * f
+        if rd["tens_dt"]:
+            props["tens_dt"] += rd["tens_dt"] * f
+        if rd["dart"] > 0:
+            dart_total += rd["dart"] * comp.porcentaje
+            dart_weight += comp.porcentaje
+
+    props["dart"] = dart_total / dart_weight if dart_weight > 0 else 0
+    return props
+
+def calcular_confianza(n_formulas: int, pct_similitud: float, campos_completos: float) -> int:
+    base = 30
+    if n_formulas >= 10: base += 20
+    elif n_formulas >= 5: base += 10
+    elif n_formulas >= 3: base += 5
+    base += int(pct_similitud * 25)
+    base += int(campos_completos * 15)
+    return min(base, 92)
+
+def buscar_similares(componentes: List[ComponenteSim], conn) -> List[dict]:
+    formulas = conn.execute("""
+        SELECT f.id, f.codigo_formula, f.descripcion, f.espesor_nominal_um
+        FROM formulas f
+        ORDER BY f.created_at DESC LIMIT 20
+    """).fetchall()
+
+    similares = []
+    comp_dict = {normalize_name(c.material_nombre): c.porcentaje for c in componentes}
+
+    for f in formulas:
+        comps_hist = conn.execute("""
+            SELECT material_nombre, SUM(porcentaje_total) as pct
+            FROM formula_componentes WHERE formula_id=? GROUP BY material_nombre
+        """, (f["id"],)).fetchall()
+
+        hist_dict = {normalize_name(r["material_nombre"]): r["pct"] for r in comps_hist}
+        if not hist_dict:
+            continue
+
+        # Similitud: suma de diferencias absolutas en % (penalizado)
+        all_keys = set(comp_dict.keys()) | set(hist_dict.keys())
+        diff = sum(abs(comp_dict.get(k,0) - hist_dict.get(k,0)) for k in all_keys)
+        similitud = max(0, 100 - diff)
+        if similitud > 40:
+            similares.append({
+                "id": f["id"],
+                "codigo": f["codigo_formula"],
+                "descripcion": f["descripcion"],
+                "similitud": round(similitud, 1)
+            })
+
+    similares.sort(key=lambda x: x["similitud"], reverse=True)
+    return similares[:5]
+
+def interpretar_formula(componentes: List[ComponenteSim], props: dict) -> str:
+    comp_dict = {normalize_name(c.material_nombre): c.porcentaje for c in componentes}
+    msgs = []
+
+    d2045 = comp_dict.get("DOWLEX NG2045B", 0)
+    d2049 = comp_dict.get("DOWLEX NG2049B", 0)
+    flexus = comp_dict.get("FLEXUS 9200ES", comp_dict.get("FLEXUS 9200", 0))
+    proxess = comp_dict.get("PROXESS 1809", 0)
+    lh118 = comp_dict.get("LH118", 0)
+    tx7001 = comp_dict.get("TX7001", 0)
+    tx7003 = comp_dict.get("TX7003", 0)
+    ldpe_total = tx7001 + tx7003
+    metaloc = flexus + proxess
+
+    if d2045 > 50:
+        msgs.append(f"Alta participación de Dowlex NG2045B ({d2045:.0f}%): se esperan buenas propiedades de punción, impacto y rasgado. LLDPE octeno de alta resistencia.")
+    if d2049 > 10:
+        msgs.append(f"Dowlex NG2049B ({d2049:.0f}%): aumenta módulo y rigidez. Excelentes propiedades ópticas.")
+    if flexus > 15:
+        msgs.append(f"Flexus 9200 ({flexus:.0f}%): mejora impacto, perforación y sellado por ser metalocénico. Monitorear COF y estabilidad de burbuja.")
+    if proxess > 10:
+        msgs.append(f"Proxess 1809 ({proxess:.0f}%): excelente procesabilidad en extrusión tubular.")
+    if lh118 > 10:
+        msgs.append(f"LH118 ({lh118:.0f}%): buen equilibrio óptica/elongación. Bajo nivel de gel.")
+    if ldpe_total > 5:
+        msgs.append(f"LDPE de alto PM ({ldpe_total:.0f}%): aporta procesabilidad y estabilidad de burbuja. Puede reducir ligeramente el módulo.")
+    if metaloc > 30:
+        msgs.append(f"Alta proporción metalocénica ({metaloc:.0f}%): esperar mejora en impacto y sellado, posible desafío en procesabilidad.")
+
+    dens = props.get("densidad", 0)
+    if dens > 0:
+        if dens > 0.922:
+            msgs.append(f"Densidad ponderada alta ({dens:.3f} g/cm³): se espera mayor módulo y rigidez.")
+        elif dens < 0.918:
+            msgs.append(f"Densidad ponderada baja ({dens:.3f} g/cm³): favorece elongación e impacto, posible reducción de módulo.")
+        else:
+            msgs.append(f"Densidad ponderada: {dens:.3f} g/cm³. MFI ponderado: {props.get('mfi',0):.2f} g/10min.")
+
+    return " ".join(msgs) if msgs else "Formulación genérica. Cargá más fórmulas históricas para mejorar la predicción."
+
+@router.post("/predecir")
+def predecir(data: SimulacionInput):
+    conn = get_db()
+    n_formulas = conn.execute("SELECT COUNT(*) FROM formulas").fetchone()[0]
+    props = calcular_propiedades_ponderadas(data.componentes)
+    similares = buscar_similares(data.componentes, conn)
+    conn.close()
+
+    espesor = data.espesor_um or 215
+    esp_factor = espesor / 50.0  # normalizado a 50µm como referencia
+
+    # Escalar propiedades al espesor objetivo
+    mod_dm   = props.get("mod_dm", 0) * (1 + 0.05 * math.log(esp_factor))
+    mod_dt   = props.get("mod_dt", 0) * (1 + 0.05 * math.log(esp_factor))
+    elong_dm = props.get("elong_dm", 0) * (1 - 0.03 * math.log(esp_factor))
+    elong_dt = props.get("elong_dt", 0) * (1 - 0.03 * math.log(esp_factor))
+    dart     = props.get("dart", 0) * math.pow(esp_factor, 0.6)
+    tear_dm  = props.get("tear_dm", 0) * math.pow(esp_factor, 0.8)
+    tear_dt  = props.get("tear_dt", 0) * math.pow(esp_factor, 0.8)
+    tens_dm  = props.get("tens_dm", 0) or (20 + dart / 400)
+    tens_dt  = props.get("tens_dt", 0) or (18 + dart / 500)
+    # Perforación estimada como función de dart y espesor
+    perf_energia = dart * espesor / 15000
+    perf_carga   = 80 + dart / 15
+
+    pct_similitud = similares[0]["similitud"] / 100 if similares else 0
+    confianza = calcular_confianza(n_formulas, pct_similitud, 0.8)
+
+    def risk(val, low, high):
+        if val < low: return "Bajo" if low > 0 else "Medio"
+        if val > high: return "Alto"
+        return "Bajo"
+
+    sim_labels = ", ".join(s["codigo"] for s in similares[:3]) if similares else "Sin similares"
+
+    resultados = [
+        {"propiedad":"Tensión ruptura DM","unidad":"MPa",
+         "estimado":round(tens_dm,1),"rango_min":round(tens_dm*0.88,1),"rango_max":round(tens_dm*1.12,1),
+         "confianza":confianza,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Tensión ruptura DT","unidad":"MPa",
+         "estimado":round(tens_dt,1),"rango_min":round(tens_dt*0.88,1),"rango_max":round(tens_dt*1.12,1),
+         "confianza":confianza,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Elongación ruptura DM","unidad":"%",
+         "estimado":round(elong_dm),"rango_min":round(elong_dm*0.85),"rango_max":round(elong_dm*1.15),
+         "confianza":confianza-3,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Elongación ruptura DT","unidad":"%",
+         "estimado":round(elong_dt),"rango_min":round(elong_dt*0.85),"rango_max":round(elong_dt*1.15),
+         "confianza":confianza-3,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Módulo secante 1% DM","unidad":"MPa",
+         "estimado":round(mod_dm),"rango_min":round(mod_dm*0.9),"rango_max":round(mod_dm*1.1),
+         "confianza":confianza-2,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Módulo secante 1% DT","unidad":"MPa",
+         "estimado":round(mod_dt),"rango_min":round(mod_dt*0.9),"rango_max":round(mod_dt*1.1),
+         "confianza":confianza-2,"riesgo":"Bajo","similares":sim_labels},
+        {"propiedad":"Energía total perforación","unidad":"J",
+         "estimado":round(perf_energia,1),"rango_min":round(perf_energia*0.8,1),"rango_max":round(perf_energia*1.2,1),
+         "confianza":confianza-8,"riesgo":"Medio" if n_formulas < 5 else "Bajo","similares":sim_labels},
+        {"propiedad":"Carga máxima perforación","unidad":"N",
+         "estimado":round(perf_carga),"rango_min":round(perf_carga*0.85),"rango_max":round(perf_carga*1.15),
+         "confianza":confianza-8,"riesgo":"Medio" if n_formulas < 5 else "Bajo","similares":sim_labels},
+        {"propiedad":"Elmendorf DM","unidad":"gF",
+         "estimado":round(tear_dm),"rango_min":round(tear_dm*0.7),"rango_max":round(tear_dm*1.3),
+         "confianza":confianza-12,"riesgo":"Medio" if n_formulas < 5 else "Bajo","similares":sim_labels},
+        {"propiedad":"Elmendorf DT","unidad":"gF",
+         "estimado":round(tear_dt),"rango_min":round(tear_dt*0.7),"rango_max":round(tear_dt*1.3),
+         "confianza":confianza-12,"riesgo":"Medio" if n_formulas < 5 else "Bajo","similares":sim_labels},
+        {"propiedad":"Dart impact","unidad":"g",
+         "estimado":round(dart),"rango_min":round(dart*0.7),"rango_max":round(dart*1.3),
+         "confianza":confianza-15,"riesgo":"Gris" if n_formulas < 5 else "Medio","similares":sim_labels},
+        {"propiedad":"COF Int/Int 72h","unidad":"--",
+         "estimado":0.45,"rango_min":0.35,"rango_max":0.60,
+         "confianza":confianza-20,"riesgo":"Gris","similares":sim_labels},
+        {"propiedad":"Espesor real esperado","unidad":"µm",
+         "estimado":espesor,"rango_min":round(espesor*0.95),"rango_max":round(espesor*1.05),
+         "confianza":confianza+5,"riesgo":"Bajo","similares":sim_labels},
+    ]
+
+    rojos = sum(1 for r in resultados if r["riesgo"]=="Alto")
+    amarillos = sum(1 for r in resultados if r["riesgo"]=="Medio")
+    riesgo_global = "Alto" if rojos >= 2 else ("Medio" if rojos >= 1 or amarillos >= 3 else "Bajo")
+
+    interpretacion = interpretar_formula(data.componentes, props)
+
+    # Guardar simulación
+    conn2 = get_db()
+    total = len(resultados)
+    codigo = f"SIM-{conn2.execute('SELECT COUNT(*)+1 FROM simulaciones').fetchone()[0]:03d}"
+    conn2.execute("""INSERT INTO simulaciones
+        (codigo,usuario,descripcion,producto,objetivo_tecnico,formula_json,resultado_json,
+         confianza_promedio,riesgo_global,estado)
+        VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (codigo, data.usuario, data.descripcion or data.objetivo_tecnico,
+         data.producto, data.objetivo_tecnico,
+         json.dumps([c.dict() for c in data.componentes]),
+         json.dumps(resultados),
+         round(sum(r["confianza"] for r in resultados)/total),
+         riesgo_global, "guardada"))
+    conn2.commit()
+    conn2.close()
+
+    return {
+        "codigo": codigo,
+        "resultados": resultados,
+        "propiedades_ponderadas": props,
+        "similares": similares,
+        "interpretacion": interpretacion,
+        "confianza_promedio": round(sum(r["confianza"] for r in resultados)/total),
+        "riesgo_global": riesgo_global,
+        "advertencia": "Resultado estimado según datos históricos y similitud técnica. Debe validarse con producción piloto y ensayo de laboratorio."
+    }
+
+@router.get("/")
+def listar_simulaciones():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM simulaciones ORDER BY created_at DESC").fetchall()
+    conn.close()
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["formula_json"] = json.loads(d["formula_json"]) if d["formula_json"] else []
+        d["resultado_json"] = json.loads(d["resultado_json"]) if d["resultado_json"] else []
+        result.append(d)
+    return result
+
+@router.get("/{sim_id}")
+def obtener_simulacion(sim_id: int):
+    conn = get_db()
+    r = conn.execute("SELECT * FROM simulaciones WHERE id=?", (sim_id,)).fetchone()
+    conn.close()
+    if not r:
+        raise HTTPException(404)
+    d = dict(r)
+    d["formula_json"] = json.loads(d["formula_json"]) if d["formula_json"] else []
+    d["resultado_json"] = json.loads(d["resultado_json"]) if d["resultado_json"] else []
+    return d
+
+@router.delete("/{sim_id}")
+def eliminar_simulacion(sim_id: int):
+    conn = get_db()
+    conn.execute("DELETE FROM simulaciones WHERE id=?", (sim_id,))
+    conn.commit()
+    conn.close()
+    return {"mensaje": "Eliminada"}

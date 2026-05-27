@@ -1,0 +1,351 @@
+from fastapi import APIRouter, UploadFile, File, HTTPException
+from database import get_db
+import json, re, os, tempfile
+
+router = APIRouter()
+
+try:
+    import openpyxl
+    OPENPYXL_OK = True
+except ImportError:
+    OPENPYXL_OK = False
+
+MATERIAL_ALIASES = {
+    "DOWLEX NG 2045B":"DOWLEX NG2045B","DOWLEX NG2045 B":"DOWLEX NG2045B",
+    "DOWLEX NG 2049B":"DOWLEX NG2049B","DOW LLDPE 1613":"DOW LLDPE 1613",
+    "FLEXUS 9200ES MX ASTM":"FLEXUS 9200es","FLEXUS 9200":"FLEXUS 9200es",
+    "PROXESS 1809":"PROXESS 1809","PROXESS1809":"PROXESS 1809",
+    "TX 7001":"TX7001","TX 7003":"TX7003","LH 118":"LH118",
+    "MB BRANCO":"MB Branco","MASTERBATCH BRANCO":"MB Branco",
+    "COMBO PRETO":"Combo Preto","MB PRETO":"Combo Preto",
+}
+
+NORMA_ALIAS = {
+    "D882":"ASTM D882","ASTM D 882":"ASTM D882",
+    "D1004":"ASTM D1004","ASTM D 1004":"ASTM D1004",
+    "F1306":"ASTM F1306","D1894":"ASTM D1894",
+    "D2103":"ASTM D2103","D1922":"ASTM D1922","D1709":"ASTM D1709A",
+}
+
+def normalize_material(name: str) -> str:
+    if not name: return name
+    n = str(name).strip().upper()
+    return MATERIAL_ALIASES.get(n, name.strip())
+
+def normalize_norma(norma: str) -> str:
+    if not norma: return norma
+    n = str(norma).strip().upper()
+    return NORMA_ALIAS.get(n, norma.strip())
+
+def try_float(val):
+    if val is None: return None
+    try: return float(str(val).replace(",",".").strip())
+    except: return None
+
+def detect_sheet_type(sheet_title: str) -> str:
+    t = sheet_title.upper()
+    if "DOSADOR" in t or "PRODUÇÃO" in t or "PRODUCAO" in t:
+        return "dosador"
+    if "ELMENDORF" in t:
+        return "elmendorf"
+    if "LAB" in t or "ANALITIC" in t or "TESTE" in t or "RESULT" in t:
+        return "laboratorio"
+    return "desconocido"
+
+def parse_dosador_sheet(sheet) -> dict:
+    data = {"general": {}, "materiales": []}
+    rows = list(sheet.iter_rows(values_only=True))
+
+    for row in rows[:30]:
+        for i, cell in enumerate(row):
+            if cell is None: continue
+            key = str(cell).strip().lower()
+            val = row[i+1] if i+1 < len(row) else None
+            if "produto" in key or "producto" in key:
+                data["general"]["producto"] = val
+            elif "medida" in key:
+                data["general"]["medida"] = val
+            elif "espessura" in key or "espesor" in key:
+                data["general"]["espesor"] = try_float(val)
+            elif "cliente" in key:
+                data["general"]["cliente"] = val
+            elif "responsavel" in key or "responsable" in key:
+                data["general"]["responsable"] = val
+            elif "bobina" in key:
+                data["general"]["nro_bobina"] = str(val) if val else None
+            elif "turno" in key:
+                data["general"]["turno"] = str(val) if val else None
+            elif "data" in key or "fecha" in key:
+                data["general"]["fecha"] = str(val) if val else None
+
+    # Buscar tabla de materiales
+    for i, row in enumerate(rows):
+        row_text = " ".join(str(c).upper() for c in row if c)
+        if "MATERIAL" in row_text or "RESINA" in row_text or "PRODUTO" in row_text:
+            for mat_row in rows[i+1:i+20]:
+                if not mat_row[0]: continue
+                nombre = normalize_material(str(mat_row[0]))
+                if len(nombre) < 2: continue
+                caps = [try_float(mat_row[j]) if j < len(mat_row) else None for j in range(1,7)]
+                data["materiales"].append({
+                    "nombre": nombre,
+                    "caps": caps
+                })
+            break
+
+    return data
+
+def parse_lab_sheet(sheet) -> list:
+    ensayos = []
+    rows = list(sheet.iter_rows(values_only=True))
+    header_row = None
+    for i, row in enumerate(rows):
+        row_str = [str(c).upper() if c else "" for c in row]
+        if any("TENSÃO" in x or "TENSAO" in x or "ELONGAC" in x or "MÓDULO" in x or "MODULO" in x or "PROPIEDAD" in x or "PROPRIEDADE" in x for x in row_str):
+            header_row = i
+            break
+
+    tipo_map = {
+        "TENSÃO": "Tracción", "TENSAO": "Tracción", "TENSION": "Tracción",
+        "ELONGAC": "Tracción", "ALONGA": "Tracción", "MÓDULO": "Tracción", "MODULO": "Tracción",
+        "RASGO": "Rasgo inicial", "RASGADO": "Rasgo inicial",
+        "PERFORAC": "Perforación", "PUNCTURE": "Perforación", "ENERGIA": "Perforación",
+        "COF": "COF", "ATRITO": "COF",
+        "ESPESSURA": "Espesor", "ESPESOR": "Espesor",
+    }
+
+    for row in rows:
+        if not row[0]: continue
+        prop = str(row[0]).strip()
+        if len(prop) < 3: continue
+        prop_up = prop.upper()
+
+        tipo = "General"
+        for k, v in tipo_map.items():
+            if k in prop_up:
+                tipo = v
+                break
+
+        # Buscar valores numéricos y texto en la fila
+        valores = []
+        texto_val = None
+        for cell in row[1:]:
+            if cell is None: continue
+            s = str(cell).strip()
+            if "NÃO ROMPEU" in s.upper() or "NAO ROMPEU" in s.upper():
+                texto_val = "Não Rompeu"
+            f = try_float(s)
+            if f is not None:
+                valores.append(f)
+
+        dir_ = "DM" if "DM" in prop_up or " MD" in prop_up else ("DT" if "DT" in prop_up or " TD" in prop_up else "--")
+
+        norma = None
+        for cell in row:
+            if cell and "ASTM" in str(cell).upper():
+                norma = normalize_norma(str(cell).strip())
+                break
+
+        unidade = None
+        for cell in row:
+            if cell and any(u in str(cell) for u in ["MPa","N/","kN","J","g/","gF","µm","%","--"]):
+                unidade = str(cell).strip()
+                break
+
+        if valores or texto_val:
+            ensayos.append({
+                "tipo_ensayo": tipo,
+                "propiedad": prop,
+                "norma": norma,
+                "unidad": unidade,
+                "direccion": dir_,
+                "valor_promedio": valores[0] if valores else None,
+                "valor_minimo": min(valores) if len(valores) > 1 else None,
+                "valor_maximo": max(valores) if len(valores) > 1 else None,
+                "valor_texto": texto_val,
+                "flag_no_rompeu": bool(texto_val),
+            })
+
+    return ensayos
+
+@router.post("/preview")
+async def preview_excel(file: UploadFile = File(...)):
+    if not OPENPYXL_OK:
+        raise HTTPException(500, "openpyxl no instalado. Ejecutá: pip install openpyxl")
+
+    content = await file.read()
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+
+    try:
+        wb = openpyxl.load_workbook(tmp_path, data_only=True)
+        hojas = []
+        for name in wb.sheetnames:
+            tipo = detect_sheet_type(name)
+            sheet = wb[name]
+            n_rows = sum(1 for row in sheet.iter_rows(values_only=True) if any(c for c in row))
+            hojas.append({
+                "nombre": name,
+                "tipo": tipo,
+                "n_filas": n_rows,
+                "importar": tipo != "desconocido"
+            })
+        return {
+            "nombre_archivo": file.filename,
+            "hojas": hojas,
+            "tmp_path": tmp_path
+        }
+    except Exception as e:
+        os.unlink(tmp_path)
+        raise HTTPException(400, f"Error leyendo Excel: {str(e)}")
+
+@router.post("/confirmar")
+async def confirmar_importacion(file: UploadFile = File(...),
+                                 hojas_seleccionadas: str = "todas",
+                                 fecha_ensayo: str = None):
+    if not OPENPYXL_OK:
+        raise HTTPException(500, "openpyxl no instalado")
+
+    content = await file.read()
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+
+    conn = get_db()
+    errores = []
+    alertas = []
+    formulas_creadas = []
+    ensayos_creados = 0
+    materiales_detectados = set()
+
+    try:
+        wb = openpyxl.load_workbook(tmp_path, data_only=True)
+        formula_map = {}
+
+        for sheet_name in wb.sheetnames:
+            tipo = detect_sheet_type(sheet_name)
+            sheet = wb[sheet_name]
+
+            if tipo == "dosador":
+                try:
+                    data = parse_dosador_sheet(sheet)
+                    gen = data["general"]
+                    # Extraer código del nombre de hoja
+                    nums = re.findall(r'\d+', sheet_name)
+                    codigo = f"CQ{nums[0]}" if nums else sheet_name[:10]
+                    desc_parts = [p for p in sheet_name.split("-") if p.strip()]
+                    desc = " - ".join(p.strip() for p in desc_parts[1:]) if len(desc_parts) > 1 else sheet_name
+
+                    c = conn.cursor()
+                    c.execute("""INSERT OR IGNORE INTO formulas
+                        (codigo_formula,descripcion,producto,medida,espesor_nominal_um,
+                         cliente,responsable,nro_bobina,turno,fecha_produccion,estado)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,'En prueba')""",
+                        (codigo, desc,
+                         str(gen.get("producto","")) if gen.get("producto") else "Silo Bolsa",
+                         str(gen.get("medida","")) if gen.get("medida") else None,
+                         gen.get("espesor"),
+                         str(gen.get("cliente","")) if gen.get("cliente") else None,
+                         str(gen.get("responsable","")) if gen.get("responsable") else None,
+                         str(gen.get("nro_bobina","")) if gen.get("nro_bobina") else None,
+                         str(gen.get("turno","")) if gen.get("turno") else None,
+                         str(gen.get("fecha","")) if gen.get("fecha") else None))
+                    fid = c.lastrowid
+                    if fid == 0:
+                        row = conn.execute("SELECT id FROM formulas WHERE codigo_formula=?", (codigo,)).fetchone()
+                        fid = row["id"] if row else None
+
+                    if fid:
+                        formula_map[sheet_name] = fid
+                        formulas_creadas.append(codigo)
+
+                        # Insertar capas
+                        nombres_capas = ["Interna","B","C Medio","D","Externa"]
+                        capa_ids = []
+                        for i, nc in enumerate(nombres_capas):
+                            c.execute("""INSERT INTO formula_capas
+                                (formula_id,nombre_capa,posicion,orden,porcentaje_estructura)
+                                VALUES (?,?,?,?,?)""",
+                                (fid,nc,nc.lower(),i+1,20.0))
+                            capa_ids.append(c.lastrowid)
+
+                        # Insertar componentes
+                        for mat in data["materiales"]:
+                            nombre_norm = mat["nombre"]
+                            materiales_detectados.add(nombre_norm)
+                            caps = mat["caps"]
+                            for i, pct in enumerate(caps[:5]):
+                                if pct and pct > 0:
+                                    # Buscar resin_id
+                                    res = conn.execute(
+                                        "SELECT id FROM resinas WHERE UPPER(nombre_comercial) LIKE ?",
+                                        (f"%{nombre_norm.upper()[:8]}%",)).fetchone()
+                                    resin_id = res["id"] if res else None
+                                    pct_total = sum(
+                                        (caps[j] or 0) * 0.2 for j in range(5)
+                                    )
+                                    c.execute("""INSERT INTO formula_componentes
+                                        (formula_id,capa_id,resin_id,material_nombre,
+                                         porcentaje_capa,porcentaje_total)
+                                        VALUES (?,?,?,?,?,?)""",
+                                        (fid, capa_ids[i] if i < len(capa_ids) else None,
+                                         resin_id, nombre_norm, pct, pct_total))
+                    conn.commit()
+                except Exception as e:
+                    errores.append(f"Error hoja {sheet_name}: {str(e)}")
+
+            elif tipo in ("laboratorio", "elmendorf"):
+                # Asignar a fórmulas ya creadas o la primera disponible
+                ensayos = parse_lab_sheet(sheet)
+                # Buscar fórmula más cercana por nombre de hoja
+                fid_target = None
+                for k, v in formula_map.items():
+                    nums_k = re.findall(r'\d+', k)
+                    nums_s = re.findall(r'\d+', sheet_name)
+                    if nums_k and nums_s and nums_k[0] == nums_s[0]:
+                        fid_target = v
+                        break
+                if not fid_target and formula_map:
+                    fid_target = list(formula_map.values())[0]
+
+                if fid_target:
+                    c = conn.cursor()
+                    for e in ensayos:
+                        c.execute("""INSERT INTO ensayos
+                            (formula_id,tipo_ensayo,propiedad,norma,unidad,direccion,
+                             valor_promedio,valor_minimo,valor_maximo,valor_texto,flag_no_rompeu,
+                             fecha_ensayo,estado)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,'Laboratorio','válido')""",
+                            (fid_target,e["tipo_ensayo"],e["propiedad"],e["norma"],e["unidad"],
+                             e["direccion"],e["valor_promedio"],e["valor_minimo"],e["valor_maximo"],
+                             e["valor_texto"],int(e["flag_no_rompeu"])))
+                        ensayos_creados += 1
+                    conn.commit()
+                else:
+                    alertas.append(f"Hoja {sheet_name}: no se pudo asignar a ninguna fórmula.")
+
+        # Registrar importación
+        conn.execute("""INSERT INTO archivos_importados
+            (nombre_archivo,formulas_detectadas,ensayos_detectados,materiales_detectados,
+             estado,errores,alertas)
+            VALUES (?,?,?,?,?,?,?)""",
+            (file.filename, len(formulas_creadas), ensayos_creados, len(materiales_detectados),
+             "completado", json.dumps(errores), json.dumps(alertas)))
+        conn.commit()
+
+    except Exception as e:
+        errores.append(f"Error general: {str(e)}")
+    finally:
+        conn.close()
+        try: os.unlink(tmp_path)
+        except: pass
+
+    return {
+        "formulas_creadas": formulas_creadas,
+        "ensayos_creados": ensayos_creados,
+        "materiales_detectados": list(materiales_detectados),
+        "errores": errores,
+        "alertas": alertas,
+        "estado": "ok" if not errores else "con_errores"
+    }

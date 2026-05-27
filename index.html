@@ -1,0 +1,109 @@
+import React, { useState } from 'react'
+import { PageTopbar, Icons, Alert } from '../components/UI'
+
+export default function Configuracion() {
+  const [saved, setSaved] = useState(false)
+  const [config, setConfig] = useState({
+    empresa: 'Pacifil Brasil',
+    usuario: 'Rodrigo Barrios',
+    cargo: 'CEO',
+    pais: 'Brasil',
+    idioma: 'es',
+    moneda: 'BRL',
+    espesor_default: '215',
+    producto_default: 'Silo Bolsa',
+    confianza_minima: '50',
+    advertencia_riesgo: 'Medio',
+  })
+
+  const set = (k, v) => setConfig(c => ({ ...c, [k]: v }))
+
+  const handleSave = () => {
+    // En versión real, esto se guardaría en la DB o localStorage
+    setSaved(true)
+    setTimeout(() => setSaved(false), 2500)
+  }
+
+  return (
+    <>
+      <PageTopbar
+        title="Configuración del sistema"
+        subtitle="Preferencias generales del Predictivo Lab"
+        actions={
+          <button className="btn btn-green" onClick={handleSave}>
+            <Icons.Save /> Guardar configuración
+          </button>
+        }
+      />
+      <div className="page-content">
+        {saved && <Alert type="ok">Configuración guardada.</Alert>}
+
+        <div className="card">
+          <div className="card-title"><Icons.Settings /> Datos de la empresa</div>
+          <div className="form-grid form-grid-3">
+            <div className="field"><label>Nombre de empresa</label><input value={config.empresa} onChange={e => set('empresa', e.target.value)} /></div>
+            <div className="field"><label>Usuario principal</label><input value={config.usuario} onChange={e => set('usuario', e.target.value)} /></div>
+            <div className="field"><label>Cargo</label><input value={config.cargo} onChange={e => set('cargo', e.target.value)} /></div>
+            <div className="field"><label>País</label>
+              <select value={config.pais} onChange={e => set('pais', e.target.value)}>
+                <option>Brasil</option><option>Argentina</option><option>Uruguay</option><option>Chile</option>
+              </select>
+            </div>
+            <div className="field"><label>Idioma interfaz</label>
+              <select value={config.idioma} onChange={e => set('idioma', e.target.value)}>
+                <option value="es">Español</option><option value="pt">Português</option>
+              </select>
+            </div>
+            <div className="field"><label>Moneda</label>
+              <select value={config.moneda} onChange={e => set('moneda', e.target.value)}>
+                <option>BRL</option><option>USD</option><option>ARS</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-title"><Icons.Atom /> Parámetros del simulador</div>
+          <div className="form-grid form-grid-3">
+            <div className="field"><label>Espesor por defecto (µm)</label><input type="number" value={config.espesor_default} onChange={e => set('espesor_default', e.target.value)} /></div>
+            <div className="field"><label>Producto por defecto</label>
+              <select value={config.producto_default} onChange={e => set('producto_default', e.target.value)}>
+                <option>Silo Bolsa</option><option>Film Industrial</option><option>Packaging</option>
+              </select>
+            </div>
+            <div className="field"><label>Confianza mínima para mostrar (%)</label><input type="number" min="0" max="100" value={config.confianza_minima} onChange={e => set('confianza_minima', e.target.value)} /></div>
+            <div className="field"><label>Alertar cuando riesgo sea</label>
+              <select value={config.advertencia_riesgo} onChange={e => set('advertencia_riesgo', e.target.value)}>
+                <option>Bajo</option><option>Medio</option><option>Alto</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-title"><Icons.Info /> Información del sistema</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, fontSize: 12 }}>
+            <div style={{ background: 'var(--g3)', borderRadius: 6, padding: '10px 14px' }}>
+              <strong style={{ color: 'var(--g1)' }}>Stack técnico</strong>
+              <div style={{ color: 'var(--tx3)', marginTop: 4, lineHeight: 1.8 }}>
+                Backend: Python 3.11 + FastAPI + SQLite<br/>
+                Frontend: React 18 + Vite + Recharts<br/>
+                BD: SQLite local (sin servidor)<br/>
+                Puerto API: 8000 · Puerto UI: 5173
+              </div>
+            </div>
+            <div style={{ background: 'var(--g3)', borderRadius: 6, padding: '10px 14px' }}>
+              <strong style={{ color: 'var(--g1)' }}>Fase actual del modelo predictivo</strong>
+              <div style={{ color: 'var(--tx3)', marginTop: 4, lineHeight: 1.8 }}>
+                Fase 1: Motor basado en propiedades ponderadas + similitud<br/>
+                Próximo: Ridge/RF con &gt;30 fórmulas históricas<br/>
+                Avanzado: LightGBM + SHAP con &gt;300 fórmulas<br/>
+                <span style={{ color: 'var(--g2)', fontWeight: 600 }}>El modelo mejora automáticamente con más datos.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  )
+}

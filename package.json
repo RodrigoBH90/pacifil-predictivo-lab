@@ -1,0 +1,110 @@
+import React, { useState, useEffect } from 'react'
+import { resinasAPI } from '../utils/api'
+import { PageTopbar, Icons, Spinner, Modal } from '../components/UI'
+
+export default function Resinas() {
+  const [resinas, setResinas] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [modal, setModal] = useState(null) // resina seleccionada
+  const [search, setSearch] = useState('')
+
+  useEffect(() => { resinasAPI.list().then(r => setResinas(r.data)).finally(() => setLoading(false)) }, [])
+
+  const filtered = resinas.filter(r =>
+    [r.nombre_comercial, r.fabricante, r.familia, r.tipo_pe]
+      .some(v => v && v.toLowerCase().includes(search.toLowerCase()))
+  )
+
+  const getProp = (resina, prop, dir) => {
+    const p = (resina.propiedades || []).find(x => x.propiedad === prop && (!dir || x.direccion === dir))
+    return p ? p.valor : '--'
+  }
+
+  return (
+    <>
+      <PageTopbar
+        title="Biblioteca de Resinas"
+        subtitle={`${resinas.length} resinas registradas con fichas técnicas`}
+        actions={
+          <input
+            style={{ border: '1.5px solid var(--g4)', borderRadius: 5, padding: '6px 10px', fontSize: 12, minWidth: 200 }}
+            placeholder="Buscar resina..."
+            value={search} onChange={e => setSearch(e.target.value)}
+          />
+        }
+      />
+      <div className="page-content">
+        {loading ? <div style={{ textAlign:'center', padding:40 }}><Spinner /></div> : (
+          <div className="resin-grid">
+            {filtered.map(r => (
+              <div key={r.id} className="resin-card" onClick={() => setModal(r)}>
+                <div className="rname">{r.nombre_comercial}</div>
+                <div className="rmfg">{r.fabricante} · {r.tipo_pe || r.familia}</div>
+                <div className="resin-tags">
+                  {r.densidad && <span className="resin-tag">ρ {r.densidad}</span>}
+                  {r.mfi && <span className="resin-tag">MFI {r.mfi}</span>}
+                  {r.comonomero && r.comonomero !== 'N/A' && <span className="resin-tag">{r.comonomero}</span>}
+                  {r.tecnologia && <span className="resin-tag">{r.tecnologia}</span>}
+                </div>
+                <div style={{ marginTop: 8, fontSize: 10, color: 'var(--tx3)', lineHeight: 1.5 }}>
+                  {r.observaciones?.slice(0, 80)}{r.observaciones?.length > 80 ? '...' : ''}
+                </div>
+                <div style={{ marginTop: 8, display: 'flex', gap: 10, fontSize: 10, color: 'var(--g2)' }}>
+                  {getProp(r,'Dart impact','--') !== '--' && <span>Dart: <strong>{getProp(r,'Dart impact','--')}g</strong></span>}
+                  {getProp(r,'Elongación ruptura','DM') !== '--' && <span>Elong DM: <strong>{getProp(r,'Elongación ruptura','DM')}%</strong></span>}
+                  {getProp(r,'Módulo secante 2%','DM') !== '--' && <span>Mód DM: <strong>{getProp(r,'Módulo secante 2%','DM')} MPa</strong></span>}
+                  {getProp(r,'Módulo secante 1%','DM') !== '--' && <span>Mód DM: <strong>{getProp(r,'Módulo secante 1%','DM')} MPa</strong></span>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <Modal open={!!modal} onClose={() => setModal(null)} title={modal?.nombre_comercial} width={700}>
+          {modal && (
+            <div>
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12, marginBottom:14 }}>
+                <div><strong>Fabricante:</strong> {modal.fabricante}</div>
+                <div><strong>Tipo:</strong> {modal.tipo_pe}</div>
+                <div><strong>Densidad:</strong> {modal.densidad} g/cm³</div>
+                <div><strong>MFI:</strong> {modal.mfi} {modal.unidad_mfi}</div>
+                <div><strong>Comonómero:</strong> {modal.comonomero}</div>
+                <div><strong>Tecnología:</strong> {modal.tecnologia}</div>
+                <div><strong>Temp. proceso:</strong> {modal.temp_min_c}–{modal.temp_max_c} °C</div>
+                <div><strong>Estado:</strong> {modal.estado}</div>
+              </div>
+              {modal.observaciones && (
+                <div style={{ background:'var(--g3)', borderRadius:5, padding:'8px 12px', fontSize:12, color:'var(--g1)', marginBottom:12 }}>
+                  {modal.observaciones}
+                </div>
+              )}
+              {modal.aplicaciones && (
+                <div style={{ fontSize:12, marginBottom:8 }}><strong>Aplicaciones:</strong> {modal.aplicaciones}</div>
+              )}
+              {modal.propiedades?.length > 0 && (
+                <>
+                  <strong style={{ fontSize:12 }}>Propiedades típicas de película:</strong>
+                  <table style={{ marginTop: 8 }}>
+                    <thead><tr><th>Propiedad</th><th>Dir.</th><th>Valor</th><th>Unidad</th><th>Norma</th><th>Esp. ref. (µm)</th></tr></thead>
+                    <tbody>
+                      {modal.propiedades.map((p, i) => (
+                        <tr key={i}>
+                          <td>{p.propiedad}</td>
+                          <td><strong>{p.direccion}</strong></td>
+                          <td><strong>{p.valor ?? '--'}</strong></td>
+                          <td style={{fontSize:10,color:'var(--tx3)'}}>{p.unidad}</td>
+                          <td style={{fontSize:10}}>{p.norma}</td>
+                          <td style={{fontSize:10,color:'var(--tx3)'}}>{p.espesor_ref_um}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              )}
+            </div>
+          )}
+        </Modal>
+      </div>
+    </>
+  )
+}
